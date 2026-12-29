@@ -1,14 +1,12 @@
 # Check Dependency Inheritance in Cargo Workspaces
 
-A Cargo subcommand that detects and fixes workspace dependency inheritance issues in Cargo workspaces. It finds crates that specify dependency versions directly instead of using [`workspace = true`](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#inheriting-a-dependency-from-a-workspace), flags version mismatches, suggests candidates for workspace promotion, and can automatically fix all reported problems.
+A Cargo subcommand that detects and fixes workspace dependency inheritance issues in Cargo workspaces. It finds crates that specify dependency versions directly instead of using [`workspace = true`](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#inheriting-a-dependency-from-a-workspace), flags version mismatches, suggests candidates for workspace promotion, and can fix most of the reported problems.
 
 ## Why?
 
 Cargo workspaces support [dependency inheritance](https://doc.rust-lang.org/cargo/reference/specifying-dependencies.html#inheriting-a-dependency-from-a-workspace), you declare shared dependency versions once in the root `Cargo.toml` under `[workspace.dependencies]`, and member crates reference them with `{ workspace = true }`. This prevents version drift and duplicated dependency specs across workspace members.
 
-However, **Cargo has no built-in lint** for detecting when a crate specifies a version directly instead of inheriting from the workspace. [Clippy issue #10306](https://github.com/rust-lang/rust-clippy/issues/10306) tracks this as a feature request but remains unimplemented.
-
-`cargo-workspace-inheritance-check` fills this gap.
+**Cargo has no built-in lint** for detecting when a crate specifies a version directly instead of inheriting from the workspace. [Cargo issue #15578](https://github.com/rust-lang/cargo/issues/15578) and [Clippy issue #10306](https://github.com/rust-lang/rust-clippy/issues/10306) track this as a feature request but remain unimplemented.
 
 ## What It Checks
 
@@ -18,6 +16,13 @@ A crate declares a dependency with an explicit version that already exists in `[
 
 ```
 error: `serde = "1.0"` in crates/foo/Cargo.toml should use `serde = { workspace = true }`
+```
+
+The suggested entry is the entry that `--fix` writes. It keeps `features`, `optional`, and `public`, and it adds `default-features = true` when the member needs it. When the member cannot inherit the workspace entry as it is, the error gives the reason, not an entry:
+
+```
+error: `core = "0.1"` in crates/foo/Cargo.toml should inherit from [workspace.dependencies]
+  hint: it requires version 0.1, but the workspace entry has no version
 ```
 
 ### 2. Version mismatch (error)
@@ -30,19 +35,31 @@ error: `rand = "0.7"` in crates/bar/Cargo.toml has a different version than work
 
 ### 3. Candidate for workspace promotion (warning)
 
-A dependency appears in multiple crates but isn't declared in `[workspace.dependencies]`. This check helps you identify dependencies that should be centralized.
+A dependency appears in multiple crates but isn't declared in `[workspace.dependencies]`.
 
 ```
 warning: `serde_yaml` appears in 3 crates but is not in [workspace.dependencies]
+  --> crates/cli/Cargo.toml
   --> crates/config/Cargo.toml
   --> crates/node/Cargo.toml
-  --> crates/cli/Cargo.toml
   hint: consider adding `serde_yaml = "0.9"` to [workspace.dependencies]
 ```
 
+The hint adds `default-features = false` when a crate sets it, as `--fix` does.
+
 By default, this is reported as a **warning** and does not cause the tool to exit with a non-zero code. Use `--promotion-failure` to treat promotion candidates as errors.
 
+### How entries are compared
+
+- The members are the crates that cargo reports for the workspace, including the root package and path dependencies inside the workspace root, so the workspace must load in cargo.
+- Cargo inherits a dependency by its key, so a member entry is compared with the `[workspace.dependencies]` entry that has the same key. Both must name the same package (`package = "..."`) from the same source: the same registry, path, or git repository and reference (`branch`, `tag`, or `rev`). Otherwise the member cannot inherit that entry, and the tool reports nothing for it.
+- A version requirement with only numbers and an optional `^`, such as `"1"` or `"^1.0"`, is compared by the versions it matches. So `"1"` and `"1.0"` are the same requirement, and `"0"` and `"0.0"` are not. Any other requirement is compared as written.
+- A path or git dependency without a version is not checked.
+- A promotion candidate is a dependency from crates.io or from a named `registry`, and it is not renamed. A path or git dependency is not a promotion candidate. Each crate counts once, even when it lists the dependency in several sections.
+
 ## Installation
+
+Requires Rust 1.88 or later.
 
 ```bash
 cargo install cargo-workspace-inheritance-check
@@ -66,8 +83,8 @@ cargo workspace-inheritance-check
 | `--promotion-threshold <N>` | Minimum number of crates a dependency must appear in before it is flagged as a promotion candidate. For example, `--promotion-threshold 3` means a dependency must appear in at least 3 crates to trigger a warning. | `2` |
 | `--promotion-failure` | Promote promotion candidate warnings to errors, causing the tool to exit with code 1 when candidates are found. Useful in CI when you want to enforce that all shared dependencies are declared in `[workspace.dependencies]`. | `false` |
 | `--format <FORMAT>` | Output format: `human` or `json` | `human` |
-| `--no-fail` | Always exit with code 0, regardless of errors found. Useful when you want to see the report without failing a CI pipeline. | `false` |
-| `--fix` | Automatically fix all reported problems. For not-inherited and version-mismatch errors, replaces explicit versions with `{ workspace = true }`. For promotion candidates, adds the dependency to `[workspace.dependencies]` and updates all member crates. Other dependency attributes (e.g. `features`, `optional`) are preserved. If any member sets `default-features = false`, the workspace dependency will too (required for correctness — Cargo ignores member-level `default-features = false` unless the workspace dependency also sets it, and the 2024 edition makes this a hard error). | `false` |
+| `--no-fail` | Exit with code 0 even when errors are found. Useful when you want to see the report without failing a CI pipeline. | `false` |
+| `--fix` | Fix the reported problems, then check again and report the problems that remain. For not-inherited and version-mismatch errors, rewrites the entry to `{ workspace = true }`. For promotion candidates, adds the dependency to `[workspace.dependencies]` and updates the member crates. See [What `--fix` changes](#what---fix-changes). | `false` |
 
 ### Examples
 
@@ -87,18 +104,33 @@ cargo workspace-inheritance-check --format json
 # Report issues without failing
 cargo workspace-inheritance-check --no-fail
 
-# Automatically fix all reported problems
+# Fix the reported problems, then report the ones that remain
 cargo workspace-inheritance-check --fix
 ```
+
+## What `--fix` Changes
+
+`--fix` rewrites a member entry only when cargo then resolves the same dependency, with two exceptions. On a version mismatch, the member moves to the workspace version. The member also gets the `features` of the workspace entry, because cargo adds them to an inherited entry.
+
+- The member entry keeps `features`, `optional`, and `public`. The tool removes the keys that the workspace entry owns, such as `version`, `registry`, `path`, `git`, and `package`.
+- When the workspace entry sets `default-features = false` and the member uses default features, the tool writes `default-features = true` on the member.
+- When the member sets `default-features = false` and the workspace entry enables default features, the tool skips the entry. Cargo ignores the member value in edition 2021, and cargo before 1.99 rejects it in edition 2024.
+- When the workspace entry spells the key `default_features` and the member uses edition 2024 or later, the tool skips the entry, because cargo rejects that spelling there.
+- A promoted entry gets `default-features = false` when any member sets it. The other members then get `default-features = true`.
+- When the member gives a version and the workspace entry gives none, the tool skips the entry, because inheriting would drop the version requirement.
+- The tool skips a promotion when the members use different versions, or when `[workspace.dependencies]` already has the key.
+
+Each skip prints a `skipped:` line with the reason.
 
 ## Exit Codes
 
 | Code | Meaning |
 |------|---------|
 | `0` | No errors found (warnings are OK unless `--promotion-failure` is set) |
-| `1` | Errors found (or promotion warnings promoted to errors via `--promotion-failure`) |
+| `1` | Errors found (or promotion warnings promoted to errors via `--promotion-failure`), or the tool could not read the workspace or write a fix |
+| `2` | Invalid command-line arguments |
 
-`--no-fail` overrides the exit code to always be `0`.
+With `--fix`, the exit code reflects the errors that remain after the fixes. `--no-fail` makes the exit code `0` when errors are found. It does not change the exit code when the tool itself fails.
 
 ## Ignore Rules
 
@@ -116,6 +148,8 @@ ignore = [
 
 Ignored dependencies are skipped in both reporting and fixing.
 
+`dependency` matches the dependency key or the package name. `member` is a path from the workspace root, and can use `..` for a crate outside the root, such as `member = "../shared"`. An absolute path works too. It is a directory, which covers the crates below it, or a manifest path. So `member = "."` covers every crate, and `member = "Cargo.toml"` covers only the root package. The `[[workspace.metadata.inheritance-check.ignore]]` array-of-tables form works too. An invalid rule, such as one without a string `dependency`, with an unknown key, or with an empty `member`, is an error.
+
 ## JSON Output
 
 Use `--format json` for machine-readable output, useful for integrating with other tools or custom CI scripts:
@@ -125,8 +159,8 @@ Use `--format json` for machine-readable output, useful for integrating with oth
   "diagnostics": [
     {
       "severity": "error",
-      "check": "not-inherited",
       "dependency": "serde",
+      "check": "not-inherited",
       "version": "1.0",
       "member": "crates/foo/Cargo.toml",
       "workspace_version": "1.0"
@@ -138,6 +172,8 @@ Use `--format json` for machine-readable output, useful for integrating with oth
   }
 }
 ```
+
+`check` is `not-inherited`, `version-mismatch`, or `promotion-candidate`.
 
 ## CI Integration
 
@@ -166,7 +202,6 @@ All inputs are optional:
 | `format` | Output format: `human` or `json` | `human` |
 | `no-fail` | Exit 0 even when errors are found | `false` |
 | `fix` | Automatically fix reported problems | `false` |
-| `version` | Version to install | `latest` |
 
 ### Without the action
 
@@ -179,10 +214,8 @@ All inputs are optional:
 
 Dependencies that use [alternate registries](https://doc.rust-lang.org/cargo/reference/registries.html#using-an-alternate-registry) are handled correctly:
 
-- A member dep like `serde = { version = "1.0", registry = "my-registry" }` will **not** match a workspace dep `serde = "1.0"` (default crates.io registry) — they are from different sources
-- Promotion candidates are grouped by name **and** registry — deps from different registries are never grouped together
-- `--fix` strips `registry` from member deps when converting to `{ workspace = true }` (the workspace dep owns the registry, just like it owns the version)
-- `--fix` carries `registry` into promoted workspace deps:
+- Promotion candidates are grouped by name **and** registry, so dependencies from different registries are never grouped together.
+- The hint and `--fix` carry `registry` into promoted workspace deps:
 
 ```
 warning: `my-crate` appears in 2 crates but is not in [workspace.dependencies]
@@ -199,3 +232,4 @@ All dependency sections in member crates are checked:
 - `[dev-dependencies]`
 - `[build-dependencies]`
 - `[target.'...'.dependencies]` (and dev/build variants)
+- `[dev_dependencies]` and `[build_dependencies]`, the spellings that cargo accepts before edition 2024.

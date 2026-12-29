@@ -1,0 +1,7 @@
+workspace = { members = ["crates/*"], dependencies = { serde = "1.0" } }
+
+[package]
+name = "root"
+
+[dependencies]
+anyhow = "1.0"

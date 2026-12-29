@@ -1,0 +1,4 @@
+[workspace]
+
+[workspace.metadata.inheritance-check]
+ignore = [{ dependency = "rand", member = ["crates/bar"] }]
